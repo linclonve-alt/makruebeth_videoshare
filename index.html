@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Screen Room</title>
+<title>makruebeth</title>
 <style>
 :root{color-scheme:dark;--bg:#14202b;--panel:#1e2e3d;--line:#38506a;--text:#eef4f8;--go:#ffc857}
 *{box-sizing:border-box}
@@ -23,13 +23,14 @@ main.actual video{width:auto;height:auto}
 </head>
 <body>
 <div id="lobby">
-  <h1>Screen Room</h1>
+  <h1>makruebeth</h1>
   <input id="name" maxlength="30" aria-label="Your name">
   <button id="join">Join room</button>
   <div id="err" role="alert"></div>
 </div>
 <header>
   <b id="people">Connecting…</b>
+  <span id="conn" role="status"></span>
   <span id="res"></span>
   <button id="zoom">Actual size</button>
   <button id="full">Fullscreen</button>
@@ -50,8 +51,14 @@ main.actual video{width:auto;height:auto}
 // ===== PASTE YOUR SUPABASE DETAILS HERE =====
 const SUPABASE_URL = 'https://onmugwllkaqigdmxseeb.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_lY_27D_KQ4GlvH-_gcROpA_8PEvDoOU';
-// Add a TURN server here if some workers can't connect
-const ICE = [{urls:'stun:stun.l.google.com:19302'}];
+// TURN relay (Metered)
+const ICE = [
+  {urls:'stun:stun.relay.metered.ca:80'},
+  {urls:'turn:standard.relay.metered.ca:80', username:'9942db35c7bb86c378e3a3fa', credential:'UwJo2e971JtB0/6G'},
+  {urls:'turn:standard.relay.metered.ca:80?transport=tcp', username:'9942db35c7bb86c378e3a3fa', credential:'UwJo2e971JtB0/6G'},
+  {urls:'turn:standard.relay.metered.ca:443', username:'9942db35c7bb86c378e3a3fa', credential:'UwJo2e971JtB0/6G'},
+  {urls:'turns:standard.relay.metered.ca:443?transport=tcp', username:'9942db35c7bb86c378e3a3fa', credential:'UwJo2e971JtB0/6G'},
+];
 const MAX_BITRATE = 10_000_000; // per viewer; lower it if your upload is slow
 // ============================================
 
@@ -61,7 +68,7 @@ const myId = crypto.randomUUID();
 const peers = new Map();
 let channel, mic, screen, speakerOn = true, myName;
 
-if (!location.hash) location.hash = crypto.randomUUID().slice(0,13);
+if (!location.hash) location.hash = 'beth';
 const room = location.hash.slice(1);
 addEventListener('hashchange', () => location.reload());
 $('name').value = pick(['Swift','Calm','Bright','Lucky','Bold']) + ' ' +
@@ -97,7 +104,15 @@ function sync() {
   ids.filter(id => id !== myId).forEach(getPeer);
   for (const [id, p] of peers) if (!state[id]) drop(id, p);
   $('people').textContent = `${ids.length} in room: ` + ids.map(id => state[id][0].name).join(', ');
-  render();
+  render(); status();
+}
+
+function status() {
+  const all = [...peers.values()];
+  const ok = all.filter(p => p.pc.connectionState === 'connected').length;
+  $('conn').textContent = !all.length ? 'Nobody else is in this room' :
+    ok === all.length ? 'Connected' :
+    all.some(p => p.pc.connectionState === 'failed') ? 'Connection blocked (TURN needed)' : `Connecting ${ok}/${all.length}`;
 }
 
 function getPeer(id) {
@@ -115,7 +130,7 @@ function getPeer(id) {
   };
   pc.onicecandidate = e => e.candidate && send(id, {ice:e.candidate});
   pc.onsignalingstatechange = () => pc.signalingState === 'stable' && p.senders.forEach(tune);
-  pc.onconnectionstatechange = () => pc.connectionState === 'failed' && pc.restartIce();
+  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') pc.restartIce(); status(); };
   pc.ontrack = ({track, streams}) => {
     if (track.kind === 'video') { p.video = new MediaStream([track]); return render(); }
     const a = new Audio();
@@ -182,7 +197,7 @@ function stopShare() {
 
 function render() {
   const state = channel.presenceState();
-  const sharer = [...peers].find(([id, p]) => state[id]?.[0].sharing && p.video);
+  const sharer = [...peers].find(([id, p]) => state[id]?.some(m => m.sharing) && p.video);
   const stream = screen || sharer?.[1].video || null;
   if ($('video').srcObject !== stream) $('video').srcObject = stream;
   $('video').hidden = !stream; $('empty').hidden = !!stream;
