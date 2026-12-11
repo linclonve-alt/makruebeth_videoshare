@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Screen Room</title>
+<style>
+:root{color-scheme:dark;--bg:#14202b;--panel:#1e2e3d;--line:#38506a;--text:#eef4f8;--go:#ffc857}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
+header,footer{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;background:var(--panel)}
+header b{margin-right:auto}
+button,input{font:inherit;padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)}
+button{cursor:pointer}
+button.on,#join{background:var(--go);border-color:var(--go);color:#14202b}
+main{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;background:#000}
+video{width:100%;height:100%;object-fit:contain}
+main.actual{display:block}
+main.actual video{width:auto;height:auto}
+#lobby{position:fixed;inset:0;display:grid;place-content:center;gap:12px;background:var(--bg);text-align:center;padding:20px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="lobby">
+  <h1>Screen Room</h1>
+  <input id="name" maxlength="30" aria-label="Your name">
+  <button id="join">Join room</button>
+  <div id="err" role="alert"></div>
+</div>
+<header>
+  <b id="people">Connecting…</b>
+  <span id="res"></span>
+  <button id="zoom">Actual size</button>
+  <button id="full">Fullscreen</button>
+  <button id="invite">Copy invite link</button>
+</header>
+<main id="stage">
+  <p id="empty">Nobody is sharing yet.</p>
+  <video id="video" autoplay playsinline muted hidden></video>
+</main>
+<footer>
+  <button id="share">Share screen</button>
+  <button id="mic">Mic off</button>
+  <button id="spk" class="on">Speaker on</button>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// ===== PASTE YOUR SUPABASE DETAILS HERE =====
+const SUPABASE_URL = 'https://onmugwllkaqigdmxseeb.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_lY_27D_KQ4GlvH-_gcROpA_8PEvDoOU';
+// Add a TURN server here if some workers can't connect
+const ICE = [{urls:'stun:stun.l.google.com:19302'}];
+const MAX_BITRATE = 10_000_000; // per viewer; lower it if your upload is slow
+// ============================================
+
+const $ = id => document.getElementById(id);
+const pick = a => a[Math.random()*a.length|0];
+const myId = crypto.randomUUID();
+const peers = new Map();
+let channel, mic, screen, speakerOn = true, myName;
+
+if (!location.hash) location.hash = crypto.randomUUID().slice(0,13);
+const room = location.hash.slice(1);
+addEventListener('hashchange', () => location.reload());
+$('name').value = pick(['Swift','Calm','Bright','Lucky','Bold']) + ' ' +
+  pick(['Otter','Falcon','Panda','Tiger','Dolphin']) + ' ' + (Math.random()*90+10|0);
+if (!navigator.mediaDevices?.getDisplayMedia) $('share').hidden = true;
+
+$('join').onclick = async () => {
+  if (SUPABASE_URL.includes('YOUR-')) return $('err').textContent = 'Add your Supabase URL and key in index.html first.';
+  $('join').disabled = true;
+  myName = $('name').value.trim() || 'Guest';
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+    mic.getAudioTracks()[0].enabled = false;
+  } catch { $('mic').textContent = 'Mic unavailable'; $('mic').disabled = true; }
+
+  const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {realtime:{params:{eventsPerSecond:50}}});
+  channel = db.channel('room:' + room, {config:{presence:{key:myId}}});
+  channel
+    .on('broadcast', {event:'signal'}, ({payload}) => payload.to === myId && onSignal(payload))
+    .on('presence', {event:'sync'}, sync)
+    .subscribe(status => {
+      if (status === 'SUBSCRIBED') { $('lobby').hidden = true; announce(); }
+      if (status === 'CHANNEL_ERROR') $('people').textContent = $('err').textContent = 'Cannot reach Supabase. Check the URL and key.';
+    });
+};
+
+const announce = () => channel.track({name:myName, sharing:!!screen});
+const send = (to, data) => channel.send({type:'broadcast', event:'signal', payload:{to, from:myId, ...data}});
+
+function sync() {
+  const state = channel.presenceState();
+  const ids = Object.keys(state);
+  ids.filter(id => id !== myId).forEach(getPeer);
+  for (const [id, p] of peers) if (!state[id]) drop(id, p);
+  $('people').textContent = `${ids.length} in room: ` + ids.map(id => state[id][0].name).join(', ');
+  render();
+}
+
+function getPeer(id) {
+  if (peers.has(id)) return peers.get(id);
+  const pc = new RTCPeerConnection({iceServers:ICE});
+  const p = {pc, audios:new Map(), senders:[], making:false, ignore:false, polite:myId > id};
+  peers.set(id, p);
+  pc.createDataChannel('keepalive');
+  mic?.getTracks().forEach(t => pc.addTrack(t, mic));
+  if (screen) addScreen(p);
+
+  pc.onnegotiationneeded = async () => {
+    try { p.making = true; await pc.setLocalDescription(); send(id, {sdp:pc.localDescription}); }
+    finally { p.making = false; }
+  };
+  pc.onicecandidate = e => e.candidate && send(id, {ice:e.candidate});
+  pc.onsignalingstatechange = () => pc.signalingState === 'stable' && p.senders.forEach(tune);
+  pc.onconnectionstatechange = () => pc.connectionState === 'failed' && pc.restartIce();
+  pc.ontrack = ({track, streams}) => {
+    if (track.kind === 'video') { p.video = new MediaStream([track]); return render(); }
+    const a = new Audio();
+    a.srcObject = new MediaStream([track]);
+    a.muted = !speakerOn;
+    a.play().catch(() => {});
+    p.audios.set(track.id, a);
+    if (streams[0]) streams[0].onremovetrack = e => {
+      p.audios.get(e.track.id)?.pause(); p.audios.delete(e.track.id);
+    };
+  };
+  return p;
+}
+
+async function onSignal({from, sdp, ice}) {
+  const p = getPeer(from), pc = p.pc;
+  try {
+    if (sdp) {
+      const clash = sdp.type === 'offer' && (p.making || pc.signalingState !== 'stable');
+      p.ignore = !p.polite && clash;
+      if (p.ignore) return;
+      await pc.setRemoteDescription(sdp);
+      if (sdp.type === 'offer') { await pc.setLocalDescription(); send(from, {sdp:pc.localDescription}); }
+    } else if (ice) await pc.addIceCandidate(ice);
+  } catch (e) { if (!p.ignore) console.error(e); }
+}
+
+function drop(id, p) { p.pc.close(); p.audios.forEach(a => a.pause()); peers.delete(id); }
+
+// Keep full resolution: drop frame rate before sharpness
+async function tune(sender) {
+  if (sender.track?.kind !== 'video') return;
+  const params = sender.getParameters();
+  if (!params.encodings?.length) return;
+  params.degradationPreference = 'maintain-resolution';
+  Object.assign(params.encodings[0], {maxBitrate:MAX_BITRATE, scaleResolutionDownBy:1});
+  await sender.setParameters(params).catch(console.warn);
+}
+
+function addScreen(p) { p.senders = screen.getTracks().map(t => p.pc.addTrack(t, screen)); }
+
+$('share').onclick = async () => {
+  if (screen) return stopShare();
+  try {
+    screen = await navigator.mediaDevices.getDisplayMedia({
+      video:{width:{ideal:3840}, height:{ideal:2160}, frameRate:{ideal:30}}, audio:true});
+  } catch { return; }
+  const v = screen.getVideoTracks()[0];
+  v.contentHint = 'detail';
+  v.onended = stopShare;
+  peers.forEach(addScreen);
+  $('share').textContent = 'Stop sharing'; $('share').classList.add('on');
+  announce(); render();
+};
+
+function stopShare() {
+  if (!screen) return;
+  screen.getTracks().forEach(t => t.stop());
+  peers.forEach(p => { p.senders.forEach(s => p.pc.removeTrack(s)); p.senders = []; });
+  screen = null;
+  $('share').textContent = 'Share screen'; $('share').classList.remove('on');
+  announce(); render();
+}
+
+function render() {
+  const state = channel.presenceState();
+  const sharer = [...peers].find(([id, p]) => state[id]?.[0].sharing && p.video);
+  const stream = screen || sharer?.[1].video || null;
+  if ($('video').srcObject !== stream) $('video').srcObject = stream;
+  $('video').hidden = !stream; $('empty').hidden = !!stream;
+  if (!stream) $('res').textContent = '';
+}
+
+$('video').onresize = () => $('res').textContent = `${$('video').videoWidth} × ${$('video').videoHeight}`;
+$('mic').onclick = () => {
+  const t = mic.getAudioTracks()[0];
+  t.enabled = !t.enabled;
+  $('mic').textContent = t.enabled ? 'Mic on' : 'Mic off';
+  $('mic').classList.toggle('on', t.enabled);
+};
+$('spk').onclick = () => {
+  speakerOn = !speakerOn;
+  peers.forEach(p => p.audios.forEach(a => { a.muted = !speakerOn; a.play().catch(() => {}); }));
+  $('spk').textContent = speakerOn ? 'Speaker on' : 'Speaker off';
+  $('spk').classList.toggle('on', speakerOn);
+};
+$('zoom').onclick = () => $('zoom').classList.toggle('on', $('stage').classList.toggle('actual'));
+$('full').onclick = () => ($('stage').requestFullscreen || $('stage').webkitRequestFullscreen)?.call($('stage'));
+$('invite').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); $('invite').textContent = 'Link copied'; }
+  catch { prompt('Copy this link', location.href); }
+};
+</script>
+</body>
+</html>
